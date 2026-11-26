@@ -147,6 +147,10 @@
     .stat-unit.red { color: var(--red); }
     .stat-label { font-size: 8px; letter-spacing: 2px; color: #333; }
     .stat-divider { width: 1px; height: 64px; background: #1a1a1a; margin: 0 8px; }
+    .leg-sep { color: #2e2e2e; margin: 0 7px; }
+    .time-row { display: flex; align-items: baseline; justify-content: center; gap: 12px; padding: 4px 0 14px; }
+    .time-label { font-size: 8px; letter-spacing: 3px; color: #444; }
+    .time-val { font-family: 'Bebas Neue', sans-serif; font-size: 26px; letter-spacing: 2px; color: #fff; line-height: 1; }
     .rate-tag { text-align: center; font-size: 9px; color: #2a2a2a; letter-spacing: 1px; margin-bottom: 16px; }
 
     .reset-btn {
@@ -275,11 +279,15 @@
         <div class="stat-label">INDEMNITÉ</div>
       </div>
     </div>
+    <div class="time-row">
+      <span class="time-label">TEMPS DE CONDUITE</span>
+      <span class="time-val" id="stat-time">—</span>
+    </div>
     <div class="rate-tag" id="rate-tag"></div>
     <button class="reset-btn" onclick="resetForm()">Nouveau calcul</button>
   </div>
 
-  <footer>Distances estimées par IA · Optimisation TSP · Aller-retour inclus</footer>
+  <footer>Distances et durées estimées par IA · Optimisation TSP · Aller-retour inclus</footer>
 </main>
 
 <script>
@@ -490,10 +498,12 @@ async function getDistances(cities) {
   if (!apiKey) throw new Error('Clé API manquante — appuie sur ⚙ pour la configurer.');
 
   const prompt =
-    `Distances routières en km (par la route, France) entre : ${cities.join(', ')}.\n` +
-    `Réponds UNIQUEMENT avec ce JSON, sans texte ni backtick :\n` +
-    `{"matrix":[[0,...],[...],...]}\n` +
-    `Matrice ${n}x${n}, diagonale=0, valeurs entières.`;
+    `Pour ces villes de France, dans cet ordre : ${cities.join(', ')}.\n` +
+    `Donne deux matrices ${n}x${n} :\n` +
+    `- "km" : distance routière en km (par la route, pas à vol d'oiseau)\n` +
+    `- "min" : temps de trajet en voiture en minutes, circulation fluide, par le trajet routier habituel\n` +
+    `Diagonale = 0, valeurs entières. Réponds UNIQUEMENT avec ce JSON, sans texte ni backtick :\n` +
+    `{"km":[[0,...],...],"min":[[0,...],...]}`;
 
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -505,7 +515,7 @@ async function getDistances(cities) {
     },
     body: JSON.stringify({
       model: 'claude-sonnet-4-6',
-      max_tokens: 1500,
+      max_tokens: 3000,
       messages: [{ role: 'user', content: prompt }]
     })
   });
@@ -530,17 +540,18 @@ async function getDistances(cities) {
   try { parsed = JSON.parse(m[0]); }
   catch (_) { throw new Error(`JSON invalide reçu`); }
 
-  const mx = parsed.matrix;
-  if (!Array.isArray(mx) || mx.length !== n)
-    throw new Error(`Matrice incorrecte (${mx?.length} lignes reçues, ${n} attendues)`);
-  for (const row of mx) {
-    if (!Array.isArray(row) || row.length !== n || row.some(v => typeof v !== 'number' || !isFinite(v)))
-      throw new Error('Matrice incorrecte (valeurs non numériques). Relance le calcul.');
-  }
+  const checkMatrix = (mx, label) => {
+    if (!Array.isArray(mx) || mx.length !== n)
+      throw new Error(`Matrice ${label} incorrecte (${Array.isArray(mx) ? mx.length : 0} lignes reçues, ${n} attendues). Relance le calcul.`);
+    for (const row of mx) {
+      if (!Array.isArray(row) || row.length !== n || row.some(v => typeof v !== 'number' || !isFinite(v)))
+        throw new Error(`Matrice ${label} incorrecte (valeurs non numériques). Relance le calcul.`);
+    }
+    // Symétrise (aller = retour) pour un trajet optimal cohérent
+    return mx.map((row, i) => row.map((v, j) => i === j ? 0 : (v + mx[j][i]) / 2));
+  };
 
-  // Symétrise (aller = retour) pour un trajet optimal cohérent
-  const sym = mx.map((row, i) => row.map((v, j) => i === j ? 0 : (v + mx[j][i]) / 2));
-  return sym;
+  return { km: checkMatrix(parsed.km, 'km'), min: checkMatrix(parsed.min, 'durées') };
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -561,7 +572,7 @@ async function calculate() {
   try {
     const cities = [departure, ...stops];
     setBtn('Calcul des distances<span class="dot">.</span><span class="dot">.</span><span class="dot">.</span>');
-    const matrix = await getDistances(cities);
+    const { km: matrix, min: minutes } = await getDistances(cities);
 
     setBtn('Optimisation<span class="dot">.</span><span class="dot">.</span><span class="dot">.</span>');
     const { order, dist } = bestRoute(matrix, cities.length);
@@ -572,8 +583,11 @@ async function calculate() {
     const cost = (km * rateVal).toFixed(2);
 
     const legs = [];
+    let totalMin = 0;
     for (let i = 0; i < routeIdx.length - 1; i++) {
-      legs.push(Math.round(matrix[routeIdx[i]][routeIdx[i + 1]]));
+      const a = routeIdx[i], b = routeIdx[i + 1];
+      legs.push({ km: Math.round(matrix[a][b]), min: Math.round(minutes[a][b]) });
+      totalMin += minutes[a][b];
     }
 
     // Update history
@@ -582,7 +596,7 @@ async function calculate() {
     cityHistory = newH.slice(0, 20);
     LS.set('ac_cities', JSON.stringify(cityHistory));
 
-    renderResults(routeNames, legs, km, cost, rateVal);
+    renderResults(routeNames, legs, km, cost, rateVal, Math.round(totalMin));
 
   } catch (e) {
     showError(e.message);
@@ -595,7 +609,13 @@ async function calculate() {
 /* ══════════════════════════════════════════════════════════
    RENDER RESULTS
 ══════════════════════════════════════════════════════════ */
-function renderResults(routeNames, legs, km, cost, rate) {
+function fmtDuration(min) {
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60), m = min % 60;
+  return m === 0 ? `${h} h` : `${h} h ${String(m).padStart(2, '0')}`;
+}
+
+function renderResults(routeNames, legs, km, cost, rate, totalMin) {
   const wrap = document.getElementById('route-wrap');
   wrap.innerHTML = '';
 
@@ -605,7 +625,7 @@ function renderResults(routeNames, legs, km, cost, rate) {
     if (i > 0) {
       const legRow = document.createElement('div');
       legRow.className = 'leg-row';
-      legRow.innerHTML = `<div class="leg-line"></div><div class="leg-km">${legs[i-1]} km</div><div class="leg-line"></div>`;
+      legRow.innerHTML = `<div class="leg-line"></div><div class="leg-km">${legs[i-1].km} km<span class="leg-sep">·</span>${fmtDuration(legs[i-1].min)}</div><div class="leg-line"></div>`;
       wrap.appendChild(legRow);
     }
 
@@ -617,7 +637,8 @@ function renderResults(routeNames, legs, km, cost, rate) {
 
   document.getElementById('stat-km').textContent = km;
   document.getElementById('stat-cost').textContent = cost;
-  document.getElementById('rate-tag').textContent = `@ ${rate.toFixed(3)} €/km · distances estimées IA`;
+  document.getElementById('stat-time').textContent = fmtDuration(totalMin);
+  document.getElementById('rate-tag').textContent = `@ ${rate.toFixed(3)} €/km · distances et durées estimées IA`;
 
   document.getElementById('results').style.display = 'block';
   document.getElementById('results').scrollIntoView({ behavior: 'smooth', block: 'start' });
